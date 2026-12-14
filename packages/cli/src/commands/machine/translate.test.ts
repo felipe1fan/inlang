@@ -1432,6 +1432,160 @@ test("a translation edited by hand is kept and listed once, and a deleted one is
   }
 });
 
+test.each([
+  `{}`,
+  `{"greeting": "", "bye": ""}`,
+  `{"greeting": " ", "bye": " "}`,
+])(
+  "a translation a coding agent writes after a run without a key is translated again once its source changes (de: %s)",
+  async (de) => {
+    clearProviderEnv();
+    vi.stubEnv("CODEX_THREAD_ID", "thread");
+    const { path, cleanup } = await projectOnDisk({
+      en: `{"greeting": "Hello", "bye": "Bye"}`,
+      de,
+    });
+    const root = nodePath.dirname(path);
+    try {
+      await expect(translateFromDisk(path)).rejects.toThrow(
+        MachineTranslateError,
+      );
+      // the agent writes the translations itself, then the user adds a key
+      // and the agent changes a source message
+      fs.writeFileSync(
+        nodePath.join(root, "messages/de.json"),
+        `{"greeting": "Hallo", "bye": "Tschüss"}`,
+      );
+      fs.writeFileSync(
+        nodePath.join(root, "messages/en.json"),
+        `{"greeting": "Hi", "bye": "Bye"}`,
+      );
+      const sources = stubGtTranslation();
+      await translateFromDisk(path);
+      expect(sources).toEqual(["Hi"]);
+    } finally {
+      await cleanup();
+    }
+  },
+);
+
+/** A message-format plural with the forms in `match`. */
+const itemsPlural = (match: Record<string, string>) =>
+  JSON.stringify({
+    items: [
+      {
+        declarations: ["input count", "local countPlural = count: plural"],
+        selectors: ["countPlural"],
+        match,
+      },
+    ],
+  });
+
+test("a translation edited by hand where its source form is blank is kept when another source form changes", async () => {
+  const en = (one: string) =>
+    itemsPlural({ "countPlural=one": one, "countPlural=*": "" });
+  const { path, read, cleanup } = await projectOnDisk({
+    en: en("One item"),
+    ja: `{}`,
+  });
+  const root = nodePath.dirname(path);
+  stubGtTranslation();
+  try {
+    // Japanese uses only the catch-all, so it gets the blank source form
+    await translateFromDisk(path);
+    fs.writeFileSync(
+      nodePath.join(root, "messages/ja.json"),
+      itemsPlural({ "countPlural=*": "アイテム" }),
+    );
+    fs.writeFileSync(nodePath.join(root, "messages/en.json"), en("One thing"));
+    await translateFromDisk(path);
+    expect(read("ja")).toContain("アイテム");
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a blank plural counts as missing when a source form it uses has text, also next to a blank one", async () => {
+  clearProviderEnv();
+  vi.stubEnv("CODEX_THREAD_ID", "thread");
+  const en = (other: string) =>
+    itemsPlural({ "countPlural=one": "", "countPlural=*": other });
+  const { path, cleanup } = await projectOnDisk({
+    en: en("Items"),
+    ja: itemsPlural({ "countPlural=*": "" }),
+  });
+  const root = nodePath.dirname(path);
+  try {
+    await expect(translateFromDisk(path)).rejects.toThrow();
+    fs.writeFileSync(
+      nodePath.join(root, "messages/ja.json"),
+      itemsPlural({ "countPlural=*": "アイテム" }),
+    );
+    fs.writeFileSync(nodePath.join(root, "messages/en.json"), en("Products"));
+    const sources = stubGtTranslation();
+    await translateFromDisk(path);
+    expect(sources).toEqual(["Products"]);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("a lock that can't be written doesn't hide how to set up a provider", async () => {
+  clearProviderEnv();
+  vi.stubEnv("CODEX_THREAD_ID", "thread");
+  const { path, cleanup } = await projectOnDisk({
+    en: `{"greeting": "Hello"}`,
+    de: `{}`,
+  });
+  const lockFile = nodePath.join(
+    nodePath.dirname(path),
+    "project.translations.lock.json",
+  );
+  fs.writeFileSync(lockFile, "{}\n");
+  fs.chmodSync(lockFile, 0o444);
+  const warn = vi.spyOn(log, "warn");
+  try {
+    await expect(translateFromDisk(path)).rejects.toThrow(
+      /^No translation provider configured/,
+    );
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /^Couldn't write project\.translations\.lock\.json: /,
+      ),
+    );
+  } finally {
+    fs.chmodSync(lockFile, 0o644);
+    await cleanup();
+  }
+});
+
+test("a missing translation counts as made from its source as it was when the last run found it missing", async () => {
+  clearProviderEnv();
+  vi.stubEnv("CODEX_THREAD_ID", "thread");
+  const { path, cleanup } = await projectOnDisk({
+    en: `{"greeting": "Hello"}`,
+    de: `{}`,
+  });
+  const root = nodePath.dirname(path);
+  try {
+    await expect(translateFromDisk(path)).rejects.toThrow();
+    fs.writeFileSync(
+      nodePath.join(root, "messages/en.json"),
+      `{"greeting": "Hi"}`,
+    );
+    await expect(translateFromDisk(path)).rejects.toThrow();
+    fs.writeFileSync(
+      nodePath.join(root, "messages/de.json"),
+      `{"greeting": "Servus"}`,
+    );
+    const sources = stubGtTranslation();
+    await translateFromDisk(path);
+    expect(sources).toEqual([]);
+  } finally {
+    await cleanup();
+  }
+});
+
 test.each(["<<<<<<< HEAD", "null", "[]", '"lock"', "1"])(
   "an unreadable lock (%s) is reported and left as it is",
   async (content) => {

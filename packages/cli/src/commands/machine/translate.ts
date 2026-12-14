@@ -362,6 +362,14 @@ export async function translateCommandAction(args: {
             }),
             noBrowserRequested: !options.browser,
             provider: options.provider,
+          }).catch(async (error: unknown) => {
+            // records the sources of the missing translations; a lock that
+            // can't be written doesn't hide how to set up a provider
+            await saveLock().catch((lockError: Error) =>
+              log.warn(lockError.message),
+            );
+            reportLock();
+            throw error;
           })));
     if (provider && !provider.supportsContext) planned = planBundles(false);
     const { plans, missing } = planned;
@@ -549,9 +557,9 @@ export async function translateCommandAction(args: {
             const original = bundles.find((b: BundleNested) => b.id === id)!;
             const before = compared!.hashes.get(lockKey(locale, id));
             const entry = lock[locale]?.[id];
-            // unless it filled an outdated translation
+            // unless it filled an outdated translation, not a missing one
             const fromCurrentSource =
-              !entry || Boolean(old) || entry.source === before?.source;
+              !entry?.target || Boolean(old) || entry.source === before?.source;
             written.set(lockKey(locale, id), {
               saved: false,
               fromCurrentSource,
