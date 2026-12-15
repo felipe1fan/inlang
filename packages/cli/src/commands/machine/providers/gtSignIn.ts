@@ -138,8 +138,9 @@ const defaultAccount: GtAccount = {
 /**
  * Signs the user in to General Translation, unless a `gt` sign-in on this
  * machine is still valid, and makes a key for the project `dir`'s .env files,
- * gt.config.json or `env` name, creating one in the user's organization
- * otherwise. The key may only translate. It and its project ID are appended
+ * gt.config.json or `env` name, else for one the user chooses or creates in
+ * their organization. The key may only translate. It and its project ID are
+ * appended
  * to `dir/.env.local`, and the key is never printed. Resolves `undefined` if
  * the user cancels the question for the organization.
  *
@@ -205,6 +206,9 @@ async function signInAndSaveKey(args: {
     );
   }
   let projectId = await findGtProjectId(dir, env);
+  // A project ID from the project or the environment, as opposed to one this
+  // run chose: only that one can be removed to choose another.
+  const configuredProject = Boolean(projectId);
 
   if (!signedIn) {
     await account.login({
@@ -245,6 +249,10 @@ async function signInAndSaveKey(args: {
     for await (const project of paginate(listProjects, { client })) {
       projects.push(project);
     }
+    // Even an account's only project is asked for: it may be a client's. A
+    // sign-in during this run doesn't make the account new, since a saved
+    // sign-in that can't be refreshed signs in again, and the API can't say
+    // which project onboarding just made.
     if (projects.length > 0 && !interactive) {
       // An agent can't answer the menu, but can ask the user and set the ID.
       throw new Error(
@@ -342,13 +350,17 @@ async function signInAndSaveKey(args: {
       permissions: [ProjectApiKeyPermission["PROJECT:TRANSLATIONS:GENERATE"]],
     },
     throwOnError: true,
-  }).catch((error: Error) => {
+  }).catch(async (error: Error) => {
     // A teammate's sign-in for the project gt.config.json shares fails here
     // if they aren't in its organization, on every run until they act.
     const noAccess =
       !createdProject &&
       error instanceof ApiError &&
       (error.status === 403 || error.status === 404);
+    const configuredIn =
+      noAccess && configuredProject
+        ? await projectIdSources(dir, env, projectId!)
+        : undefined;
     throw new Error(
       `Couldn't create a General Translation API key for project ${projectId}: ${
         noAccess
@@ -356,7 +368,11 @@ async function signInAndSaveKey(args: {
               error.status === 403
                 ? "If you are a member of its organization, ask a project admin for project:api_keys:write. If you aren't, ask to be invited"
                 : "If you aren't a member of its organization, ask to be invited"
-            }, or remove the project ID from gt.config.json and the .env files to create your own project, then run again.`
+            }, or ${
+              configuredIn
+                ? removeProjectIdSteps(configuredIn)
+                : `run this command again to choose another project, or create one at ${GT_DASHBOARD_URL} and run it with GT_PROJECT_ID=<its ID>`
+            }.`
           : error.message
       }`,
       { cause: error },
@@ -406,6 +422,108 @@ async function isSignedIn(account: GtAccount): Promise<boolean> {
       throw error;
     },
   );
+}
+
+/**
+ * Where a configured project ID is set: gt.config.json and the .env files
+ * that name it, and a variable that only the shell sets, as agents are told
+ * to set GT_PROJECT_ID. `env` holds the .env files' variables too.
+ */
+async function projectIdSources(
+  dir: string,
+  env: Record<string, string | undefined>,
+  projectId: string,
+): Promise<{ files: string[]; variable?: string }> {
+  const files: string[] = [];
+  if ((await readGtConfigProjectId(dir).catch(() => undefined)) === projectId) {
+    files.push("gt.config.json");
+  }
+  const fromFiles = new Set<string>();
+  for (const file of [".env.local", ".env"]) {
+    const variables = await readEnvFile(dir, file).catch(() => ({}));
+    for (const [name, value] of Object.entries(variables)) {
+      if (!PROJECT_ID.test(name) || value !== projectId) continue;
+      fromFiles.add(name);
+      if (!files.includes(file)) files.push(file);
+    }
+  }
+  const variable = Object.entries(env).find(
+    ([name, value]) =>
+      PROJECT_ID.test(name) && value === projectId && !fromFiles.has(name),
+  )?.[0];
+  return { files, variable };
+}
+
+/**
+ * How to stop using a configured project, for the places `projectIdSources`
+ * found. The run after it must name General Translation: without a project
+ * ID, a run without a terminal, as through a task runner, would use the
+ * community service.
+ */
+function removeProjectIdSteps({
+  files,
+  variable,
+}: {
+  files: string[];
+  variable?: string;
+}): string {
+  const rerun =
+    "run this command again with --provider gt to choose or create another project";
+  const steps = [
+    ...(files.length > 0
+      ? [`remove the project ID from ${files.join(" and ")}`]
+      : []),
+    ...(variable ? [`unset ${variable} in the shell`] : []),
+  ];
+  if (steps.length === 0) {
+    return `remove the project ID from gt.config.json and the .env files, then ${rerun}`;
+  }
+  // Another ID in the shell than a file's fails as a mismatch.
+  if (variable && files.length === 0) {
+    return `set ${variable} to another project's ID and run again, or ${steps[0]} and ${rerun}`;
+  }
+  return `${steps.join(" and ")}, then ${rerun}`;
+}
+
+/** Codes of a request that never reached the server, as in a sandbox without network access. */
+const NETWORK_ERROR_CODES = new Set([
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EPERM",
+  "EACCES",
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "ETIMEDOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
+
+/**
+ * Whether a sign-in failed because General Translation couldn't be reached:
+ * a network error code anywhere in the error's causes, or the auth package's
+ * failure without an HTTP status, which doesn't keep the network error.
+ */
+export function isNetworkFailure(error: unknown): boolean {
+  let cause = error;
+  // A few levels: wrappers add one each.
+  for (let depth = 0; depth < 5 && cause instanceof Error; depth++) {
+    const code = (cause as { code?: unknown }).code;
+    // A file error, such as an unreadable stored sign-in, names its path.
+    const fileError = typeof (cause as { path?: unknown }).path === "string";
+    if (typeof code === "string" && NETWORK_ERROR_CODES.has(code) && !fileError)
+      return true;
+    if (
+      cause instanceof UserAuthError &&
+      code === "oauth" &&
+      cause.message.includes("Check the authorization server") &&
+      !/\(HTTP \d+\)/.test(cause.message)
+    ) {
+      return true;
+    }
+    cause = cause.cause;
+  }
+  return false;
 }
 
 /**

@@ -8,11 +8,13 @@ import type { ProjectSettings } from "@inlang/sdk";
 import { log } from "../../../utilities/log.js";
 import {
   findGtProjectId,
+  isNetworkFailure,
   readGtCredentials,
   shareGtProjectId,
   signInToGt,
   type GtAccount,
 } from "./gtSignIn.js";
+import { resolveMachineTranslateProvider } from "./resolveProvider.js";
 
 type SignInArgs = Parameters<typeof signInToGt>[0];
 
@@ -156,6 +158,23 @@ function fakeAccount(
   return { account, login, requests: api.requests };
 }
 
+/** `fakeAccount` options for gt's stored sign-in that can't be refreshed until the user signs in again. */
+function expiredSignIn(): Parameters<typeof fakeAccount>[1] {
+  let expired = true;
+  return {
+    signedIn: true,
+    login: async () => {
+      expired = false;
+    },
+    getAccessToken: async () => {
+      if (expired) {
+        throw new UserAuthError("oauth", "Could not refresh your login");
+      }
+      return "user-token";
+    },
+  };
+}
+
 /** Answers prompts in order and records them. */
 function fakePrompt(answer: unknown) {
   const prompts: Array<Parameters<NonNullable<SignInArgs["prompt"]>>> = [];
@@ -282,6 +301,64 @@ function signIn(
 
 const read = (dir: string, file: string) =>
   fs.readFileSync(nodePath.join(dir, file), "utf8");
+
+describe("isNetworkFailure", () => {
+  const offline = Object.assign(new Error("getaddrinfo ENOTFOUND"), {
+    code: "ENOTFOUND",
+  });
+  test.each([
+    [
+      "a network code in the causes",
+      new Error(
+        "Couldn't create the General Translation project: fetch failed",
+        { cause: new TypeError("fetch failed", { cause: offline }) },
+      ),
+    ],
+    // The auth package drops the network error and blames the server.
+    [
+      "the auth package's failure without an HTTP status",
+      new UserAuthError(
+        "oauth",
+        "Could not complete device sign in",
+        "Check the authorization server and try again",
+      ),
+    ],
+  ])("is true for %s", (_, error) => {
+    expect(isNetworkFailure(error)).toBe(true);
+  });
+  test.each([
+    [
+      "an HTTP error from the server",
+      new UserAuthError(
+        "oauth",
+        "Could not complete device sign in (HTTP 500)",
+        "Check the authorization server and try again",
+      ),
+    ],
+    [
+      "a denied sign-in",
+      new UserAuthError(
+        "oauth",
+        "Sign in was denied in the browser",
+        "Run `gt login` again",
+      ),
+    ],
+    [
+      "another error",
+      new Error("Your General Translation account has no organization."),
+    ],
+    [
+      "a file error, as for an unreadable stored sign-in",
+      Object.assign(
+        new Error("EACCES: permission denied, open 'credentials.json'"),
+        { code: "EACCES", syscall: "open", path: "credentials.json" },
+      ),
+    ],
+    ["a non-error", "ENOTFOUND"],
+  ])("is false for %s", (_, error) => {
+    expect(isNetworkFailure(error)).toBe(false);
+  });
+});
 
 describe("shareGtProjectId", () => {
   /** The key and project ID in ENV_LOCAL. */
@@ -423,10 +500,71 @@ describe("signInToGt", () => {
           account: gt.account,
         }),
       ).rejects.toThrow(
-        `Couldn't create a General Translation API key for project prj_team: Forbidden. ${advice}, or remove the project ID from gt.config.json and the .env files to create your own project, then run again.`,
+        `Couldn't create a General Translation API key for project prj_team: Forbidden. ${advice}, or remove the project ID from gt.config.json, then run this command again with --provider gt to choose or create another project.`,
       );
     },
   );
+
+  // The saved-login errors tell agents to set GT_PROJECT_ID in the shell.
+  test("when the key for a project set only in the shell is denied, says to change the shell variable", async () => {
+    captureLog();
+    const gt = fakeAccount(
+      fakeApi({
+        fail: {
+          path: "/v2/projects/prj_b/api-keys",
+          status: 403,
+          body: { error: "Forbidden", code: "forbidden" },
+        },
+      }),
+      { signedIn: true },
+    );
+    await expect(
+      signIn({
+        dir: tree(),
+        env: { GT_PROJECT_ID: "prj_b" },
+        interactive: false,
+        account: gt.account,
+      }),
+    ).rejects.toThrow(
+      "Couldn't create a General Translation API key for project prj_b: Forbidden. If you are a member of its organization, ask a project admin for project:api_keys:write. If you aren't, ask to be invited, or set GT_PROJECT_ID to another project's ID and run again, or unset GT_PROJECT_ID in the shell and run this command again with --provider gt to choose or create another project.",
+    );
+    // With the ID in gt.config.json too, another ID in the shell would be a
+    // mismatch, so only removing both is offered.
+    await expect(
+      signIn({
+        dir: tree({ "gt.config.json": '{"projectId":"prj_b"}' }),
+        env: { GT_PROJECT_ID: "prj_b" },
+        interactive: false,
+        account: gt.account,
+      }),
+    ).rejects.toThrow(
+      /, or remove the project ID from gt\.config\.json and unset GT_PROJECT_ID in the shell, then run this command again with --provider gt to choose or create another project\.$/,
+    );
+  });
+
+  test("when the project chosen in the menu denies a key, says to choose another instead of removing an ID that was never set", async () => {
+    captureLog();
+    const gt = fakeAccount(
+      fakeApi({
+        projects: [teamProjects[1]!],
+        fail: {
+          path: "/v2/projects/prj_b/api-keys",
+          status: 403,
+          body: { error: "Forbidden", code: "forbidden" },
+        },
+      }),
+      { signedIn: true },
+    );
+    await expect(
+      signIn({
+        dir: tree(),
+        prompt: fakePrompt("prj_b").prompt,
+        account: gt.account,
+      }),
+    ).rejects.toThrow(
+      "Couldn't create a General Translation API key for project prj_b: Forbidden. If you are a member of its organization, ask a project admin for project:api_keys:write. If you aren't, ask to be invited, or run this command again to choose another project, or create one at https://dash.generaltranslation.com and run it with GT_PROJECT_ID=<its ID>.",
+    );
+  });
 
   const teamProjects = [
     { id: "prj_a", name: "Website", orgId: "org_1", orgName: "Emails" },
@@ -467,6 +605,41 @@ describe("signInToGt", () => {
       `GT_PROJECT_ID=prj_c\nGT_DEV_API_KEY=${API_KEY}\n`,
     );
   });
+
+  // The account's only project may be a client's, also after a sign-in in
+  // this run: a saved sign-in that can't be refreshed signs in again. With
+  // each, how many times the user signs in.
+  const oneProjectSignIns: Array<
+    [string, () => Parameters<typeof fakeAccount>[1], number]
+  > = [
+    ["a saved sign-in", () => ({ signedIn: true }), 0],
+    ["no saved sign-in", () => ({}), 1],
+    ["a saved sign-in that can't be refreshed", expiredSignIn, 1],
+  ];
+
+  test.each(oneProjectSignIns)(
+    "with %s, asks which project to use even when the account has one, before making a key",
+    async (_, options, logins) => {
+      captureLog();
+      const dir = tree();
+      const gt = fakeAccount(
+        fakeApi({ projects: [teamProjects[0]!] }),
+        options(),
+      );
+      const { prompts, prompt } = fakePrompt(undefined);
+      expect(
+        await signIn({ dir, prompt, account: gt.account }),
+      ).toBeUndefined();
+      expect(gt.login).toHaveBeenCalledTimes(logins);
+      expect(prompts.map(([message]) => message)).toEqual([
+        "Which General Translation project should this inlang project use?",
+      ]);
+      expect(gt.requests.map((request) => request.path)).toEqual([
+        "/v2/projects",
+      ]);
+      expect(fs.readdirSync(dir)).toEqual([]);
+    },
+  );
 
   test("creates a project when the user chooses to, asking for the organization only then", async () => {
     captureLog();
@@ -1106,6 +1279,34 @@ describe("signInToGt", () => {
       );
     });
 
+    test.each(oneProjectSignIns)(
+      "with %s, lists the account's only project instead of making a key for it",
+      async (_, options, logins) => {
+        captureLog();
+        const dir = tree();
+        const gt = fakeAccount(
+          fakeApi({ projects: [teamProjects[1]!] }),
+          options(),
+        );
+        await expect(
+          signIn({
+            dir,
+            interactive: false,
+            login: true,
+            noBrowser: true,
+            account: gt.account,
+          }),
+        ).rejects.toThrow(
+          "Your General Translation account has projects. Ask the user which one this inlang project should use:\n- App (organization Acme): prj_b\n",
+        );
+        expect(gt.login).toHaveBeenCalledTimes(logins);
+        expect(gt.requests.map((request) => request.path)).toEqual([
+          "/v2/projects",
+        ]);
+        expect(fs.readdirSync(dir)).toEqual([]);
+      },
+    );
+
     test("fails instead of asking which project, and creates nothing", async () => {
       captureLog();
       const dir = tree();
@@ -1204,5 +1405,103 @@ describe("signInToGt", () => {
       "Which General Translation organization should the project belong to?",
       expect.objectContaining({ type: "select" }),
     );
+  });
+});
+
+// Through provider resolution, as `machine translate` runs it: which service
+// a run without a terminal, an agent or a provider setting reaches.
+describe("signInToGt with resolveMachineTranslateProvider", () => {
+  const project = (id: string, name: string, orgName: string) => ({
+    id,
+    name,
+    orgId: "org_1",
+    orgName,
+  });
+
+  function resolveIn(
+    dir: string,
+    account: GtAccount,
+    args: Partial<Parameters<typeof resolveMachineTranslateProvider>[0]> = {},
+  ) {
+    return resolveMachineTranslateProvider({
+      env: {},
+      projectPath: nodePath.join(dir, "project.inlang"),
+      settings,
+      interactive: false,
+      signIn: (signInArgs) => signInToGt({ ...signInArgs, account }),
+      ...args,
+    });
+  }
+
+  /** Requests that didn't go to the fake General Translation API, such as a translation. */
+  const otherRequests = () =>
+    vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValue(new Error("unexpected request"));
+
+  // A saved sign-in that can't be refreshed signs in again, and the account's
+  // only project may be a client's.
+  test("after signing in again, `--provider gt --no-browser` lists the only project before making a key or translating", async () => {
+    captureLog();
+    const fetch = otherRequests();
+    const dir = tree();
+    const gt = fakeAccount(
+      fakeApi({ projects: [project("prj_client", "Client app", "Client")] }),
+      expiredSignIn(),
+    );
+    await expect(
+      resolveIn(dir, gt.account, {
+        provider: "gt",
+        noBrowser: true,
+        noBrowserRequested: true,
+      }),
+    ).rejects.toThrow(
+      "Your General Translation account has projects. Ask the user which one this inlang project should use:\n- Client app (organization Client): prj_client\n",
+    );
+    expect(gt.login).toHaveBeenCalledOnce();
+    expect(gt.requests.map((request) => request.path)).toEqual([
+      "/v2/projects",
+    ]);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(fs.readdirSync(dir)).toEqual([]);
+  });
+
+  // Without the project ID, nothing would choose General Translation.
+  test("the rerun that a denied shell GT_PROJECT_ID's advice gives stays on General Translation", async () => {
+    captureLog();
+    const fetch = otherRequests();
+    const dir = tree();
+    const gt = fakeAccount(
+      fakeApi({
+        projects: [project("prj_own", "Mine", "Emails")],
+        fail: {
+          path: "/v2/projects/prj_client/api-keys",
+          status: 403,
+          body: { error: "Forbidden", code: "forbidden" },
+        },
+      }),
+      { signedIn: true },
+    );
+    const denied: Error = await resolveIn(dir, gt.account, {
+      env: { GT_PROJECT_ID: "prj_client" },
+    }).catch((error) => error);
+    expect(denied.message).toMatch(
+      /^Couldn't create a General Translation API key for project prj_client: /,
+    );
+    // The advice's rerun without the shell variable: a community provider
+    // would resolve here instead of failing.
+    await expect(
+      resolveIn(dir, gt.account, {
+        provider: /--provider (\w+)/.exec(denied.message)?.[1],
+      }),
+    ).rejects.toThrow(
+      "Your General Translation account has projects. Ask the user which one this inlang project should use:\n- Mine (organization Emails): prj_own\n",
+    );
+    expect(gt.requests.map((request) => request.path)).toEqual([
+      "/v2/projects/prj_client/api-keys",
+      "/v2/projects",
+    ]);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(fs.readdirSync(dir)).toEqual([]);
   });
 });
