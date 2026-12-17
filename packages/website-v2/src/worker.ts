@@ -29,9 +29,9 @@ const POSTHOG_KEY = "phc_rH1nuPeAuDviJYOBl36xX5g5o6j41VMK8xp12bChT2i";
 const POSTHOG_CAPTURE_URL = "https://us.i.posthog.com/i/v0/e/";
 /** The bot filter of the "AI bot access" PostHog dashboard. */
 const BOT_USER_AGENT =
-  /bot|crawl|spider|chatgpt-user|claude-user|perplexity-user|mistralai-user|meta-externalfetcher|meta-externalagent|gemini|oai-operator|google-extended|bytespider/i;
+  /bot|crawl|spider|chatgpt-user|claude-user|perplexity-user|mistralai-user|meta-externalfetcher|meta-externalagent|gemini|oai-operator|google-extended|bytespider|claude-code|opencode|claude-web|anthropic-ai|cohere-ai/i;
 /** Pages, robots.txt, llms.txt and sitemaps; not images. */
-const LOGGED_PATH = /(\/|\/[^/.]+|\.(html|md|txt|xml))$/;
+const LOGGED_PATH = /(\/|\/[^/.]+|\.(html|mdx?|txt|xml))$/i;
 
 type Env = { ASSETS?: { fetch(request: Request): Promise<Response> } };
 type ExecutionContext = { waitUntil(promise: Promise<unknown>): void };
@@ -72,7 +72,7 @@ export default {
       LOGGED_PATH.test(url.pathname)
     ) {
       ctx.waitUntil(
-        logBotRequest(request, url, response.status).catch((error) =>
+        logBotRequest(request, url, response).catch((error) =>
           console.error("Failed to log bot request", error),
         ),
       );
@@ -173,7 +173,23 @@ async function route(request: Request, url: URL, env?: Env) {
   return paraglideMiddleware(request, () => handler(request));
 }
 
-async function logBotRequest(request: Request, url: URL, status: number) {
+async function logBotRequest(request: Request, url: URL, served: Response) {
+  const accept = request.headers.get("accept");
+  const contentType = served.headers.get("content-type");
+  // The Worker sets Content-Location when it selects a Markdown asset.
+  // Check the actual media type and request too, including revalidation.
+  const negotiated =
+    (served.ok || served.status === 304) &&
+    served.headers.get("content-location")?.endsWith(".md") &&
+    contentType?.split(";", 1)[0]?.trim().toLowerCase() === "text/markdown" &&
+    accept?.split(",").some((range) => {
+      const [type, ...params] = range.toLowerCase().split(";");
+      if (type?.trim() !== "text/markdown") return false;
+      const q = params.find((part) => /^\s*q\s*=/.test(part));
+      if (!q) return true;
+      const weight = Number(q.slice(q.indexOf("=") + 1));
+      return weight > 0 && weight <= 1;
+    });
   const response = await fetch(POSTHOG_CAPTURE_URL, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -186,7 +202,14 @@ async function logBotRequest(request: Request, url: URL, status: number) {
         $pathname: url.pathname,
         $raw_user_agent: request.headers.get("user-agent"),
         method: request.method,
-        status_code: status,
+        status_code: served.status,
+        accept: accept?.slice(0, 1024) ?? null,
+        response_content_type: contentType,
+        markdown_reason: /\.mdx?$/i.test(url.pathname)
+          ? "explicit_url"
+          : negotiated
+            ? "accept_header"
+            : "none",
         tracking_source: "cloudflare_inlang_worker",
         is_tracking_test: false,
         $process_person_profile: false,

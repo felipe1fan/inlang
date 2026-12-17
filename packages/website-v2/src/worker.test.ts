@@ -165,6 +165,159 @@ describe("worker", () => {
     ]);
   });
 
+  it.each([
+    ["/en/docs/introduction", "none"],
+    ["/guide.md", "explicit_url"],
+    ["/guide.mdx", "explicit_url"],
+  ])(
+    "logs the requested and returned formats independently for %s",
+    async (path, reason) => {
+      const { response, events } = await get(
+        path + "?ignored=1",
+        "OAI-SearchBot/1.0",
+        undefined,
+        { accept: "text/markdown, text/html;q=0.9", cookie: "private=yes" },
+      );
+      expect(await response.text()).toBe("ssr");
+      expect(JSON.stringify(events)).not.toContain("private=yes");
+      expect(events).toMatchObject([
+        {
+          properties: {
+            $pathname: path,
+            accept: "text/markdown, text/html;q=0.9",
+            response_content_type: "text/plain;charset=UTF-8",
+            markdown_reason: reason,
+          },
+        },
+      ]);
+    },
+  );
+
+  it("records a negotiated response separately from a direct Markdown URL", async () => {
+    const send = vi.fn(async () => new Response("ok"));
+    vi.stubGlobal("fetch", send);
+    await worker.fetch(
+      new Request("https://inlang.com/fr/docs/settings", {
+        headers: { accept: "text/markdown", "user-agent": GPTBOT },
+      }),
+      {
+        ASSETS: {
+          fetch: async () => new Response("# Settings", {
+            headers: {
+              "Content-Location": "/fr/docs/settings.md",
+              "Content-Type": "text/markdown; charset=utf-8",
+            },
+          }),
+        },
+      },
+      { waitUntil() {} },
+    );
+    expect(send).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      body: expect.stringContaining('"markdown_reason":"accept_header"'),
+    }));
+  });
+
+  it.each([
+    ["text/markdown", "Text/Markdown; charset=utf-8", 200, "accept_header"],
+    ["text/markdown", "text/markdown", 304, "accept_header"],
+    ["text/markdown", "text/markdown-extra", 200, "none"],
+    ["text/markdown", "text/markdown", 503, "none"],
+    ["text/html", "text/markdown", 200, "none"],
+    ["*/*", "text/markdown", 200, "none"],
+    ["text/markdown;q=0", "text/markdown", 200, "none"],
+    ["text/markdown;q=2", "text/markdown", 200, "none"],
+    [
+      "text/html;q=0.5, Text/Markdown;q=1",
+      "text/markdown",
+      200,
+      "accept_header",
+    ],
+  ])(
+    "classifies HEAD with %s returning %s (%i)",
+    async (accept, type, status, reason) => {
+      const posthog = vi.fn(
+        async (_url: string, _init: RequestInit) => new Response("ok"),
+      );
+      vi.stubGlobal("fetch", posthog);
+      const pending: Promise<unknown>[] = [];
+      const env = {
+        POSTHOG_KEY: "phc_test",
+        ASSETS: {
+          fetch: async () =>
+            new Response(null, {
+              status,
+              headers: {
+                "Content-Location": "/fr/docs/settings.md",
+                "Content-Type": type,
+              },
+            }),
+        },
+      };
+      const response = await worker.fetch(
+        new Request("https://inlang.com/fr/docs/settings?private=query", {
+          method: "HEAD",
+          headers: {
+            accept,
+            "user-agent": "Claude-SearchBot",
+            cookie: "private=cookie",
+          },
+        }),
+        env,
+        { waitUntil: (promise) => pending.push(promise) },
+      );
+      await Promise.all(pending);
+      expect(response.status).toBe(status);
+      expect(response.body).toBeNull();
+      expect(posthog).toHaveBeenCalledOnce();
+      const body = posthog.mock.calls[0]![1].body as string;
+      expect(body).not.toContain("private=");
+      expect(JSON.parse(body).properties).toMatchObject({
+        $pathname: "/fr/docs/settings",
+        method: "HEAD",
+        status_code: status,
+        response_content_type: type,
+        markdown_reason: reason,
+      });
+    },
+  );
+
+  it("observes a coding agent without forcing a Markdown response", async () => {
+    const { response, events } = await get("/en/docs/introduction", "OpenCode/1.0", undefined, {
+      accept: "text/markdown",
+    });
+    expect(await response.text()).toBe("ssr");
+    expect(events).toHaveLength(1);
+  });
+
+  it("keeps missing request and response headers null on a redirect", async () => {
+    const { events } = await get("/blog", GPTBOT);
+    expect(events).toMatchObject([
+      {
+        properties: {
+          status_code: 307,
+          accept: null,
+          response_content_type: null,
+          markdown_reason: "none",
+        },
+      },
+    ]);
+  });
+
+  it("limits the recorded Accept value without touching the response", async () => {
+    const accept = "text/html," + "x".repeat(1100);
+    const { events, response } = await get(
+      "/llms.txt",
+      "Claude-Code",
+      undefined,
+      { accept },
+    );
+    expect(await response.text()).toBe("# inlang");
+    expect(events).toMatchObject([
+      { properties: { accept: accept.slice(0, 1024) } },
+    ]);
+  });
+
   it("doesn't log a browser's request", async () => {
     const { events } = await get("/llms.txt");
     expect(events).toEqual([]);
