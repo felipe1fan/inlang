@@ -77,7 +77,12 @@ if (existsSync(pagesPath)) {
 
 const sitemapPath = path.join(clientDist, "sitemap.xml");
 if (existsSync(sitemapPath)) {
-  let sitemap = readFileSync(sitemapPath, "utf8");
+  // TanStack emits HTTPS here. XML namespace identifiers must match the
+  // Sitemaps protocol exactly, independently of the page URLs.
+  let sitemap = readFileSync(sitemapPath, "utf8").replace(
+    /(<urlset\b[^>]*?\sxmlns=")https:\/\/www\.sitemaps\.org\/schemas\/sitemap\/0\.9"/,
+    '$1http://www.sitemaps.org/schemas/sitemap/0.9"',
+  );
   if (!sitemap.includes("xmlns:xhtml=")) {
     sitemap = sitemap.replace(
       "<urlset ",
@@ -111,4 +116,15 @@ if (existsSync(sitemapPath)) {
     },
   );
   writeFileSync(sitemapPath, cleaned);
+
+  // Keep the section sitemap at the root so it covers every locale prefix.
+  // Reuse the final entries, including their exclusions and hreflang links.
+  const docsSitemap = cleaned.replace(
+    /\s*<url>\s*<loc>([^<]+)<\/loc>[\s\S]*?<\/url>/g,
+    (entry, loc) => {
+      const route = stripLocale(new URL(loc).pathname);
+      return route.startsWith("/docs/") ? entry : "";
+    },
+  );
+  writeFileSync(path.join(clientDist, "sitemap-docs.xml"), docsSitemap);
 }

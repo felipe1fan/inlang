@@ -2,6 +2,8 @@ import {
   createStartHandler,
   defaultStreamHandler,
 } from "@tanstack/react-start/server";
+import { prefersMarkdown, withAccept } from "./markdown-response";
+import { docsHomePath } from "./documentation/docsHome";
 import { getParaglideBlogRedirectForPath } from "./blog/paraglideBlogRedirects";
 import {
   getLegacyRedirect,
@@ -16,7 +18,6 @@ import {
   isSupportedLocale,
   pickLocaleFromAcceptLanguage,
   resolveLocaleVariantRedirect,
-  stripLocalePrefix,
   withLocalePrefix,
   type SupportedLocale,
 } from "./i18n/config";
@@ -81,9 +82,22 @@ export default {
 };
 
 async function route(request: Request, url: URL, env?: Env) {
+  const read = request.method === "GET" || request.method === "HEAD";
+  const { locale: pathLocale, pathWithoutLocale: unprefixedPath } =
+    extractLocaleFromPathname(url.pathname);
+  if (read && env?.ASSETS && /^\/docs\/[\w-]+\.md$/.test(unprefixedPath)) {
+    // The short /docs/*.md URLs always select English, even with a locale cookie.
+    const target = new URL(url);
+    target.pathname = withLocalePrefix(
+      unprefixedPath,
+      pathLocale ?? DEFAULT_LOCALE,
+    );
+    return env.ASSETS.fetch(new Request(target, request));
+  }
+
   // Schema endpoints, static assets, and serverFn endpoints stay unprefixed.
   if (isNonLocalizedPath(url.pathname)) {
-    if (env?.ASSETS && (request.method === "GET" || request.method === "HEAD")) {
+    if (env?.ASSETS && read) {
       const asset = await env.ASSETS.fetch(request);
       if (asset.status !== 404) return asset;
     }
@@ -91,7 +105,6 @@ async function route(request: Request, url: URL, env?: Env) {
   }
 
   // Standalone / legacy redirects work whether prefixed or unprefixed (single hop).
-  const unprefixedPath = stripLocalePrefix(url.pathname);
   const legacyUidMatch = unprefixedPath.match(/^\/m\/([^/]+)\/?$/);
   const redirect =
     (legacyUidMatch ? getLegacyRedirect(legacyUidMatch[1]) : undefined) ??
@@ -103,23 +116,34 @@ async function route(request: Request, url: URL, env?: Env) {
     return Response.redirect(location.toString(), redirect.statusCode);
   }
 
-  // Regional / cased locale prefixes (e.g. /zh-CN/docs -> /zh/docs).
+  // Resolve both docs aliases together with any regional or cased prefix.
+  const docsIndex = /^\/(?:docs|documentation)\/?$/;
+  // Regional / cased locale prefixes (e.g. /zh-CN/blog -> /zh/blog).
   const variantRedirect = resolveLocaleVariantRedirect(url.pathname);
   if (variantRedirect) {
     const target = new URL(url.toString());
-    target.pathname = variantRedirect.target;
+    const { locale, pathWithoutLocale } = extractLocaleFromPathname(variantRedirect.target);
+    target.pathname = read && locale && docsIndex.test(pathWithoutLocale)
+      ? withLocalePrefix(docsHomePath, locale)
+      : variantRedirect.target;
     return Response.redirect(target.toString(), variantRedirect.status);
   }
 
   // Always-prefixed URLs: redirect unprefixed page requests to /:locale/...
-  const { locale: pathLocale } = extractLocaleFromPathname(url.pathname);
-  if (!pathLocale && (request.method === "GET" || request.method === "HEAD")) {
+  // Old lint-rule links now point to the CLI guide for translation checks.
+  const retiredRules = /^\/c\/lint-rules\/?$/.test(unprefixedPath);
+  const isDocsIndex = docsIndex.test(unprefixedPath);
+  if (read && (!pathLocale || isDocsIndex || retiredRules)) {
     const preferredLocale =
+      pathLocale ??
       getCookieLocale(request) ??
       pickLocaleFromAcceptLanguage(request.headers.get("accept-language")) ??
       DEFAULT_LOCALE;
     const target = new URL(url.toString());
-    target.pathname = withLocalePrefix(url.pathname, preferredLocale);
+    target.pathname = withLocalePrefix(
+      retiredRules ? "/blog/inlang-check" : isDocsIndex ? docsHomePath : url.pathname,
+      preferredLocale,
+    );
     return new Response(null, {
       status: 307,
       headers: {
@@ -131,9 +155,18 @@ async function route(request: Request, url: URL, env?: Env) {
   }
 
   // `run_worker_first` in wrangler.json sends pages here before the static assets.
-  if (env?.ASSETS && (request.method === "GET" || request.method === "HEAD")) {
+  if (env?.ASSETS && read) {
+    const doc = /^\/docs\/[\w-]+$/.test(unprefixedPath);
+    if (doc && prefersMarkdown(request.headers.get("accept"))) {
+      const target = new URL(url);
+      target.pathname += ".md";
+      const mirror = await env.ASSETS.fetch(new Request(target, request));
+      if (mirror.ok || mirror.status === 304) {
+        return withAccept(mirror, target.pathname);
+      }
+    }
     const asset = await env.ASSETS.fetch(request);
-    if (asset.status !== 404) return asset;
+    if (asset.status !== 404) return doc ? withAccept(asset) : asset;
   }
 
   // TanStack Router owns URL rewriting via router.rewrite, so keep the original request URL.
