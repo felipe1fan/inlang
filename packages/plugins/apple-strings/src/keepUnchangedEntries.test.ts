@@ -96,6 +96,16 @@ describe("export with the existing file", () => {
     expect(output).toBe(previous);
   });
 
+  test("unquoted keys and other escapes are kept next to an edit", () => {
+    const infoPlist = `NSCameraUsageDescription = "Scan a code, it\\'s fast";
+CFBundleName = App;
+`;
+    expect(reexport(infoPlist)).toBe(infoPlist);
+    expect(
+      reexport(infoPlist, (data) => setText(data, "CFBundleName", "My App")),
+    ).toBe(infoPlist.replace("= App;", '= "My App";'));
+  });
+
   test("a new message is inserted after the message that precedes it in sorted order", () => {
     const output = reexport(previous, (data) => {
       addMessage(data, "delete", "Delete");
