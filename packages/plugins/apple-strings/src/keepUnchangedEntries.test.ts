@@ -145,6 +145,21 @@ CFBundleName = App;
     );
   });
 
+  test("a line comment ends at every line break that Foundation knows", () => {
+    for (const lineBreak of ["\n", "\r\n", "\r", "\u2028", "\u2029"]) {
+      const source =
+        ["// names", "CFBundleName=App; // short", 'Camera="Scan";'].join(
+          lineBreak,
+        ) + lineBreak;
+      expect(reexport(source)).toBe(source);
+      const output = reexport(source, (data) =>
+        removeMessage(data, "CFBundleName"),
+      );
+      expect(output).toContain('Camera="Scan";');
+      expect(output).not.toContain("CFBundleName");
+    }
+  });
+
   test("entries that share a line are removed without the line", () => {
     const oneLine = '"a" = "A"; "b" = "B";  "c" = "C";\n';
     expect(reexport(oneLine, (data) => removeMessage(data, "a"))).toBe(

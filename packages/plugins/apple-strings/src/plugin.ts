@@ -345,6 +345,7 @@ function parseStringsFile(source: string) {
 function scanStringsFile(source: string) {
   const entries: Array<Entry & { value: string }> = [];
   const comments: Comment[] = [];
+  const lineBreak = /[\n\r\u2028\u2029]/g;
   let cursor = 0;
   const whitespaceAndComments = () => {
     while (cursor < source.length) {
@@ -352,13 +353,9 @@ function scanStringsFile(source: string) {
         cursor++;
       } else if (source.startsWith("//", cursor)) {
         const start = cursor;
-        cursor = source.indexOf("\n", cursor + 2);
-        if (cursor === -1) cursor = source.length;
-        // without a carriage return of the line break
-        comments.push({
-          start,
-          end: source[cursor - 1] === "\r" ? cursor - 1 : cursor,
-        });
+        lineBreak.lastIndex = cursor + 2;
+        cursor = lineBreak.exec(source)?.index ?? source.length;
+        comments.push({ start, end: cursor });
       } else if (source.startsWith("/*", cursor)) {
         const end = source.indexOf("*/", cursor + 2);
         if (end === -1) throw new Error("Unterminated Apple .strings comment");
